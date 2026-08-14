@@ -6,6 +6,7 @@ mod solver;
 
 use clap::Parser;
 use fraction::{Fraction, FractionError};
+use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
 use itertools::Itertools;
 use solver::{SourceCombinations, solve, source_combinations};
 use std::collections::BTreeMap;
@@ -16,6 +17,7 @@ use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Duration;
 use tempfile::NamedTempFile;
 use tokio::sync::Semaphore;
 use tokio::task::{JoinError, JoinSet};
@@ -87,11 +89,16 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
 fn solve_row(numbers: Vec<i64>, target: Fraction) -> Result<OutputRow, FractionError> {
     let solutions = solve(&numbers, target)?;
     let solution_count = solutions.len();
+    let solutions = solutions
+        .iter()
+        .map(ToString::to_string)
+        .sorted()
+        .join(" | ");
     Ok(OutputRow {
         source_numbers: format!("[{}]", numbers.iter().format(", ")),
         has_solution: solution_count != 0,
         solution_count,
-        solutions: solutions.iter().format(" | ").to_string(),
+        solutions,
     })
 }
 
@@ -115,9 +122,58 @@ fn spawn_solver_task(
 
 async fn solve_to_csv(
     path: &Path,
+    combinations: SourceCombinations,
+    target: Fraction,
+    solver_threads: NonZeroUsize,
+) -> Result<(), Box<dyn Error>> {
+    let progress = solver_progress(combinations.total_count());
+    let result = solve_to_csv_inner(path, combinations, target, solver_threads, &progress).await;
+    if result.is_ok() {
+        progress.finish_with_message("complete");
+    } else {
+        progress.abandon_with_message("failed");
+    }
+    result
+}
+
+fn solver_progress(total_count: Option<u64>) -> ProgressBar {
+    let progress = match total_count {
+        Some(total) => {
+            let progress = ProgressBar::new(total);
+            progress.set_style(
+                ProgressStyle::with_template(
+                    "{spinner:.green} [{elapsed_precise}] [{wide_bar:.cyan/blue}] \
+                     {pos}/{len} ({percent}%, ETA {eta}) {msg}",
+                )
+                .expect("the progress bar template is valid")
+                .progress_chars("=>-"),
+            );
+            progress
+        }
+        None => {
+            let progress = ProgressBar::new_spinner();
+            progress.set_style(
+                ProgressStyle::with_template(
+                    "{spinner:.green} [{elapsed_precise}] solved {pos} combinations {msg}",
+                )
+                .expect("the progress spinner template is valid"),
+            );
+            progress
+        }
+    };
+    if cfg!(test) {
+        progress.set_draw_target(ProgressDrawTarget::hidden());
+    }
+    progress.enable_steady_tick(Duration::from_millis(100));
+    progress
+}
+
+async fn solve_to_csv_inner(
+    path: &Path,
     mut combinations: SourceCombinations,
     target: Fraction,
     solver_threads: NonZeroUsize,
+    progress: &ProgressBar,
 ) -> Result<(), Box<dyn Error>> {
     let mut output = CsvOutput::new(path)?;
     let semaphore = Arc::new(Semaphore::new(solver_threads.get()));
@@ -149,6 +205,7 @@ async fn solve_to_csv(
         };
         let (index, row) = task??;
         completed.insert(index, row?);
+        progress.inc(1);
 
         while let Some(row) = completed.remove(&next_output_index) {
             output.write_row(row)?;
@@ -327,6 +384,15 @@ mod tests {
             records[1],
             csv::StringRecord::from(vec!["[1, 1, 1, 1]", "false", "0", ""])
         );
+    }
+
+    #[test]
+    fn sorts_solution_text_lexicographically() {
+        let row = solve_row(vec![1, 2, 3, 4], Fraction::from_integer(24)).unwrap();
+        let solutions: Vec<_> = row.solutions.split(" | ").collect();
+
+        assert!(solutions.len() > 1);
+        assert!(solutions.windows(2).all(|pair| pair[0] <= pair[1]));
     }
 
     #[test]

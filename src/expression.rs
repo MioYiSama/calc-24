@@ -85,6 +85,136 @@ impl Expr {
         }
     }
 
+    /// Returns a canonical key for solution de-duplication.
+    ///
+    /// The key recursively normalizes additive terms and multiplicative factors
+    /// while the original expression remains unchanged for display.
+    pub(crate) fn solution_key(&self) -> Self {
+        match &self.kind {
+            ExprKind::Number(value) => Self::number(*value),
+            ExprKind::Binary { op, left, right } => {
+                let left = left.solution_key();
+                let right = right.solution_key();
+
+                match op {
+                    Op::Add | Op::Subtract => Self::canonical_sum(*op, left, right),
+                    Op::Multiply | Op::Divide => Self::canonical_product(*op, left, right),
+                }
+            }
+        }
+    }
+
+    fn canonical_sum(op: Op, left: Self, right: Self) -> Self {
+        let mut positive = Vec::new();
+        let mut negative = Vec::new();
+        Self::collect_additive_terms(left, false, &mut positive, &mut negative);
+        Self::collect_additive_terms(right, op == Op::Subtract, &mut positive, &mut negative);
+        positive.retain(|term| !term.is_zero());
+        negative.retain(|term| !term.is_zero());
+        positive.sort();
+        negative.sort();
+
+        let mut positive = positive.into_iter();
+        let first = positive.next().unwrap_or_else(|| Self::number(0));
+        let sum = positive.fold(first, |left, right| Self::binary(Op::Add, left, right));
+        negative
+            .into_iter()
+            .fold(sum, |left, right| Self::binary(Op::Subtract, left, right))
+    }
+
+    fn collect_additive_terms(
+        expression: Self,
+        negate: bool,
+        positive: &mut Vec<Self>,
+        negative: &mut Vec<Self>,
+    ) {
+        match expression.kind {
+            ExprKind::Binary {
+                op: Op::Add,
+                left,
+                right,
+            } => {
+                Self::collect_additive_terms(*left, negate, positive, negative);
+                Self::collect_additive_terms(*right, negate, positive, negative);
+            }
+            ExprKind::Binary {
+                op: Op::Subtract,
+                left,
+                right,
+            } => {
+                Self::collect_additive_terms(*left, negate, positive, negative);
+                Self::collect_additive_terms(*right, !negate, positive, negative);
+            }
+            kind if negate => negative.push(Self { kind }),
+            kind => positive.push(Self { kind }),
+        }
+    }
+
+    fn canonical_product(op: Op, left: Self, right: Self) -> Self {
+        let mut numerator = Vec::new();
+        let mut denominator = Vec::new();
+        Self::collect_multiplicative_factors(left, false, &mut numerator, &mut denominator);
+        Self::collect_multiplicative_factors(
+            right,
+            op == Op::Divide,
+            &mut numerator,
+            &mut denominator,
+        );
+        numerator.retain(|factor| !factor.is_one());
+        denominator.retain(|factor| !factor.is_one());
+        numerator.sort();
+        denominator.sort();
+
+        let numerator = Self::multiply_factors(numerator);
+        if denominator.is_empty() {
+            numerator
+        } else {
+            Self::binary(Op::Divide, numerator, Self::multiply_factors(denominator))
+        }
+    }
+
+    fn collect_multiplicative_factors(
+        expression: Self,
+        invert: bool,
+        numerator: &mut Vec<Self>,
+        denominator: &mut Vec<Self>,
+    ) {
+        match expression.kind {
+            ExprKind::Binary {
+                op: Op::Multiply,
+                left,
+                right,
+            } => {
+                Self::collect_multiplicative_factors(*left, invert, numerator, denominator);
+                Self::collect_multiplicative_factors(*right, invert, numerator, denominator);
+            }
+            ExprKind::Binary {
+                op: Op::Divide,
+                left,
+                right,
+            } => {
+                Self::collect_multiplicative_factors(*left, invert, numerator, denominator);
+                Self::collect_multiplicative_factors(*right, !invert, numerator, denominator);
+            }
+            kind if invert => denominator.push(Self { kind }),
+            kind => numerator.push(Self { kind }),
+        }
+    }
+
+    fn multiply_factors(factors: Vec<Self>) -> Self {
+        let mut factors = factors.into_iter();
+        let first = factors.next().unwrap_or_else(|| Self::number(1));
+        factors.fold(first, |left, right| Self::binary(Op::Multiply, left, right))
+    }
+
+    fn is_one(&self) -> bool {
+        matches!(self.kind, ExprKind::Number(1))
+    }
+
+    fn is_zero(&self) -> bool {
+        matches!(self.kind, ExprKind::Number(0))
+    }
+
     fn collect_associative_operands(op: Op, expression: Self, output: &mut Vec<Self>) {
         match expression.kind {
             ExprKind::Binary {
@@ -373,6 +503,124 @@ mod tests {
             ),
         );
         assert_eq!(expression.calc(), Ok(Fraction::from_integer(24)));
+    }
+
+    #[test]
+    fn removes_multiplicative_identity_at_any_depth_for_deduplication() {
+        let multiplied = binary(
+            Op::Add,
+            binary(Op::Multiply, number(1), number(2)),
+            number(3),
+        );
+        let divided = binary(Op::Add, number(2), binary(Op::Divide, number(3), number(1)));
+        let expected = binary(Op::Add, number(2), number(3));
+
+        assert_eq!(multiplied.solution_key(), expected);
+        assert_eq!(divided.solution_key(), expected);
+        assert_ne!(multiplied, divided);
+
+        let one_over_two = binary(Op::Divide, number(1), number(2));
+        assert_eq!(one_over_two.solution_key(), one_over_two);
+    }
+
+    #[test]
+    fn sorts_divisors_in_left_associated_chains_for_deduplication() {
+        let divide_by_eight_then_nine = binary(
+            Op::Divide,
+            number(1),
+            binary(
+                Op::Divide,
+                binary(Op::Divide, number(3), number(8)),
+                number(9),
+            ),
+        );
+        let divide_by_nine_then_eight = binary(
+            Op::Divide,
+            number(1),
+            binary(
+                Op::Divide,
+                binary(Op::Divide, number(3), number(9)),
+                number(8),
+            ),
+        );
+
+        assert_ne!(divide_by_eight_then_nine, divide_by_nine_then_eight);
+        assert_eq!(
+            divide_by_eight_then_nine.solution_key(),
+            divide_by_nine_then_eight.solution_key()
+        );
+
+        let right_associated = binary(
+            Op::Divide,
+            number(1),
+            binary(
+                Op::Divide,
+                number(3),
+                binary(Op::Divide, number(8), number(9)),
+            ),
+        );
+        assert_ne!(
+            divide_by_eight_then_nine.solution_key(),
+            right_associated.solution_key()
+        );
+    }
+
+    #[test]
+    fn normalizes_mixed_addition_and_subtraction_chains() {
+        let subtract_then_add = binary(
+            Op::Add,
+            binary(Op::Subtract, number(1), number(2)),
+            number(3),
+        );
+        let add_then_subtract = binary(
+            Op::Subtract,
+            binary(Op::Add, number(1), number(3)),
+            number(2),
+        );
+        assert_eq!(subtract_then_add.calc(), add_then_subtract.calc());
+        assert_eq!(
+            subtract_then_add.solution_key(),
+            add_then_subtract.solution_key()
+        );
+
+        let different_sign = binary(
+            Op::Subtract,
+            number(1),
+            binary(Op::Add, number(2), number(3)),
+        );
+        assert_ne!(
+            subtract_then_add.solution_key(),
+            different_sign.solution_key()
+        );
+    }
+
+    #[test]
+    fn normalizes_mixed_multiplication_and_division_chains() {
+        let divide_then_multiply = binary(
+            Op::Multiply,
+            binary(Op::Divide, number(2), number(3)),
+            number(4),
+        );
+        let multiply_then_divide = binary(
+            Op::Divide,
+            binary(Op::Multiply, number(2), number(4)),
+            number(3),
+        );
+        assert_eq!(divide_then_multiply.calc(), multiply_then_divide.calc());
+        assert_eq!(
+            divide_then_multiply.solution_key(),
+            multiply_then_divide.solution_key()
+        );
+
+        let reciprocal = binary(
+            Op::Divide,
+            number(2),
+            binary(Op::Divide, number(3), number(4)),
+        );
+        assert_eq!(
+            divide_then_multiply.solution_key(),
+            reciprocal.solution_key()
+        );
     }
 
     #[test]

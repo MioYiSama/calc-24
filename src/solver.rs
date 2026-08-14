@@ -2,12 +2,14 @@
 
 use crate::expression::{Expr, Op};
 use crate::fraction::{Fraction, FractionError};
-use std::collections::BTreeSet;
+use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) struct SourceCombinations {
     current: Option<Vec<i64>>,
     maximum: i64,
     repeat: bool,
+    total_count: Option<u64>,
 }
 
 pub(crate) fn source_combinations(
@@ -53,10 +55,15 @@ pub(crate) fn source_combinations(
         current: Some(initial),
         maximum,
         repeat,
+        total_count: combination_count(range_size, count, repeat),
     })
 }
 
 impl SourceCombinations {
+    pub(crate) fn total_count(&self) -> Option<u64> {
+        self.total_count
+    }
+
     fn advance(&mut self) {
         let current = self
             .current
@@ -90,6 +97,28 @@ impl SourceCombinations {
     }
 }
 
+fn combination_count(range_size: usize, count: usize, repeat: bool) -> Option<u64> {
+    let source_count = u128::try_from(range_size).ok()?;
+    let selection_count = u128::try_from(count).ok()?;
+    let population = if repeat {
+        source_count.checked_add(selection_count)?.checked_sub(1)?
+    } else {
+        source_count
+    };
+    let selections = selection_count.min(population.checked_sub(selection_count)?);
+    let mut result = 1_u128;
+    let mut index = 1_u128;
+
+    while index <= selections {
+        result = result.checked_mul(population - selections + index)? / index;
+        if result > u128::from(u64::MAX) {
+            return None;
+        }
+        index += 1;
+    }
+    u64::try_from(result).ok()
+}
+
 impl Iterator for SourceCombinations {
     type Item = Vec<i64>;
 
@@ -102,14 +131,31 @@ impl Iterator for SourceCombinations {
 
 pub(crate) fn solve(numbers: &[i64], target: Fraction) -> Result<BTreeSet<Expr>, FractionError> {
     let expressions = generate_expressions(numbers)?;
-    expressions
-        .into_iter()
-        .filter_map(|expression| match expression.calc() {
-            Ok(value) if value == target => Some(Ok(expression)),
-            Ok(_) => None,
-            Err(error) => Some(Err(error)),
-        })
-        .collect()
+    let mut unique = BTreeMap::new();
+
+    for expression in expressions {
+        if expression.calc()? == target {
+            let key = expression.solution_key();
+            match unique.entry(key) {
+                Entry::Vacant(entry) => {
+                    entry.insert(expression);
+                }
+                Entry::Occupied(mut entry)
+                    if representative_rank(&expression) < representative_rank(entry.get()) =>
+                {
+                    entry.insert(expression);
+                }
+                Entry::Occupied(_) => {}
+            }
+        }
+    }
+
+    Ok(unique.into_values().collect())
+}
+
+fn representative_rank(expression: &Expr) -> (usize, String) {
+    let text = expression.to_string();
+    (text.len(), text)
 }
 
 fn generate_expressions(numbers: &[i64]) -> Result<BTreeSet<Expr>, FractionError> {
@@ -210,6 +256,24 @@ mod tests {
     }
 
     #[test]
+    fn reports_total_combination_count_when_it_fits() {
+        assert_eq!(
+            source_combinations(1, 10, 4, false).unwrap().total_count(),
+            Some(210)
+        );
+        assert_eq!(
+            source_combinations(1, 3, 4, true).unwrap().total_count(),
+            Some(15)
+        );
+        assert_eq!(
+            source_combinations(0, 1_000_000_000, 4, false)
+                .unwrap()
+                .total_count(),
+            None
+        );
+    }
+
+    #[test]
     fn finds_known_solutions_and_no_solution_cases() {
         let target = Fraction::from_integer(24);
         let simple = solve(&[1, 2, 3, 4], target).unwrap();
@@ -232,8 +296,10 @@ mod tests {
         let target = Fraction::from_integer(24);
         let solutions = solve(&[2, 3, 4, 5], target).unwrap();
         let text: BTreeSet<String> = solutions.iter().map(ToString::to_string).collect();
+        let keys: BTreeSet<Expr> = solutions.iter().map(Expr::solution_key).collect();
 
         assert_eq!(text.len(), solutions.len());
+        assert_eq!(keys.len(), solutions.len());
         assert!(
             solutions
                 .iter()
@@ -242,9 +308,65 @@ mod tests {
     }
 
     #[test]
+    fn treats_multiply_and_divide_by_one_as_one_solution_at_any_position() {
+        let target = Fraction::from_integer(24);
+        let identity_free_product = Expr::binary(Op::Multiply, Expr::number(4), Expr::number(6));
+        let raw_matching_count = generate_expressions(&[1, 4, 6])
+            .unwrap()
+            .into_iter()
+            .filter(|expression| expression.calc() == Ok(target))
+            .filter(|expression| expression.solution_key() == identity_free_product)
+            .count();
+        assert!(raw_matching_count > 1);
+
+        let solutions = solve(&[1, 4, 6], target).unwrap();
+        let matching_class: Vec<_> = solutions
+            .iter()
+            .filter(|expression| expression.solution_key() == identity_free_product)
+            .collect();
+
+        assert_eq!(matching_class.len(), 1);
+        assert_eq!(matching_class[0].calc(), Ok(target));
+    }
+
+    #[test]
+    fn deduplicates_permuted_divisors_in_left_associated_chains() {
+        let target = Fraction::from_integer(24);
+        let first = Expr::binary(
+            Op::Divide,
+            Expr::number(1),
+            Expr::binary(
+                Op::Divide,
+                Expr::binary(Op::Divide, Expr::number(3), Expr::number(8)),
+                Expr::number(9),
+            ),
+        );
+        let key = first.solution_key();
+        let raw_matching_count = generate_expressions(&[1, 3, 8, 9])
+            .unwrap()
+            .into_iter()
+            .filter(|expression| expression.calc() == Ok(target))
+            .filter(|expression| expression.solution_key() == key)
+            .count();
+        assert!(raw_matching_count > 1);
+
+        let matching_count = solve(&[1, 3, 8, 9], target)
+            .unwrap()
+            .into_iter()
+            .filter(|expression| expression.solution_key() == key)
+            .count();
+        assert_eq!(matching_count, 1);
+    }
+
+    #[test]
     fn pair_reduction_matches_independent_tree_shape_oracle() {
         let numbers = [1, 2, 3, 4];
         let actual = generate_expressions(&numbers).unwrap();
+        assert!(
+            actual
+                .iter()
+                .all(|expression| expression.calc() == expression.solution_key().calc())
+        );
         let mut expected = BTreeSet::new();
         for permutation in numbers.into_iter().permutations(numbers.len()).unique() {
             expected.extend(ordered_tree_oracle(&permutation).unwrap());

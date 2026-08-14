@@ -19,6 +19,7 @@ writes the results to a CSV file.
 - Minimal parentheses that preserve the expression tree under standard
   precedence and left-associativity rules
 - Parallel solving across all available logical CPUs using Tokio
+- Live progress reporting with completion percentage, elapsed time, and ETA
 - Stable, machine-readable CSV output, including combinations with no solution
 
 ## Requirements
@@ -102,7 +103,8 @@ source_numbers,has_solution,solution_count,solutions
 This example corresponds to `--min 1 --max 3 --count 2 --target 3`
 without `--repeat`.
 
-Rows and expressions are emitted in deterministic order.
+Rows are emitted in deterministic combination order, and each row's solutions
+are sorted lexicographically by their displayed expression.
 
 ## What Counts as the Same Solution?
 
@@ -115,9 +117,25 @@ counted once:
 (3 + 1) + 2
 ```
 
-Subtraction and division preserve operand direction and tree structure. The
-solver does not apply distributivity or broader algebraic simplification, so
-expressions that are mathematically equivalent only through other identities
+Multiplication and division by the literal number `1` are also ignored when
+solutions are compared. This is applied recursively, so `1 * x`, `x / 1`, and
+the same operations nested anywhere inside a larger expression count as one
+solution. The selected output expression still shows how every source number
+was used.
+
+Mixed addition/subtraction chains are normalized as sorted positive and
+negative terms. Mixed multiplication/division chains are likewise normalized
+as sorted numerator and denominator factors. For example, each pair below
+counts as one solution:
+
+```text
+a - b + c       a + c - b
+a / b * c       a * c / b
+1 / (3 / 8 / 9) 1 / (3 / 9 / 8)
+```
+
+The solver does not apply distributivity or broader algebraic simplification,
+so expressions that are mathematically equivalent only through other identities
 may be counted separately.
 
 Parentheses are removed only when doing so preserves the normalized binary tree.
@@ -151,6 +169,10 @@ all logical CPUs reported by the operating system, while a bounded reorder
 window keeps the CSV rows deterministic. The search still grows combinatorially
 as the range or number count increases, so the defaults are intended for the
 traditional four-number puzzle.
+
+While solving, the CLI shows completed combinations, elapsed time, and an ETA.
+If the total combination count exceeds the progress bar's numeric range, it
+automatically falls back to an indeterminate spinner with a completed count.
 
 ## Development
 

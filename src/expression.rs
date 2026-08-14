@@ -1,3 +1,5 @@
+//! Canonical arithmetic expression trees, evaluation, ordering, and display.
+
 use crate::fraction::{Fraction, FractionError};
 use std::cmp::Ordering;
 use std::fmt;
@@ -116,6 +118,10 @@ impl Expr {
     }
 
     fn needs_parentheses(&self, parent: Op, side: Side) -> bool {
+        if matches!(&self.kind, ExprKind::Number(value) if *value < 0) {
+            return true;
+        }
+
         let parent_precedence = op_precedence(parent);
         let child_precedence = self.precedence();
         if child_precedence != parent_precedence {
@@ -367,5 +373,18 @@ mod tests {
             ),
         );
         assert_eq!(expression.calc(), Ok(Fraction::from_integer(24)));
+    }
+
+    #[test]
+    fn parenthesizes_negative_operands() {
+        assert_eq!(number(-1).to_string(), "-1");
+        assert_eq!(
+            binary(Op::Subtract, number(-1), number(-2)).to_string(),
+            "(-1) - (-2)"
+        );
+        assert_eq!(
+            binary(Op::Divide, number(0), number(-3)).to_string(),
+            "0 / (-3)"
+        );
     }
 }

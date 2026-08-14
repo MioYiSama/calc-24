@@ -1,14 +1,21 @@
+//! Lazy source-number enumeration and exhaustive expression search.
+
 use crate::expression::{Expr, Op};
 use crate::fraction::{Fraction, FractionError};
-use itertools::Itertools;
 use std::collections::BTreeSet;
+
+pub(crate) struct SourceCombinations {
+    current: Option<Vec<i64>>,
+    maximum: i64,
+    repeat: bool,
+}
 
 pub(crate) fn source_combinations(
     minimum: i64,
     maximum: i64,
     count: usize,
     repeat: bool,
-) -> Result<Vec<Vec<i64>>, String> {
+) -> Result<SourceCombinations, String> {
     if count == 0 {
         return Err("--count must be at least 1".to_owned());
     }
@@ -25,17 +32,72 @@ pub(crate) fn source_combinations(
         ));
     }
 
-    let values: Vec<i64> = (minimum..=maximum).collect();
-    let combinations = if repeat {
-        values
-            .iter()
-            .copied()
-            .combinations_with_replacement(count)
-            .collect()
+    let mut initial = Vec::new();
+    initial
+        .try_reserve_exact(count)
+        .map_err(|_| "--count is too large for this platform".to_owned())?;
+    if repeat {
+        initial.resize(count, minimum);
     } else {
-        values.iter().copied().combinations(count).collect()
-    };
-    Ok(combinations)
+        for offset in 0..count {
+            let offset = i128::try_from(offset).expect("usize fits in i128");
+            let value = i128::from(minimum) + offset;
+            initial.push(
+                i64::try_from(value)
+                    .expect("validated source combination values always fit in i64"),
+            );
+        }
+    }
+
+    Ok(SourceCombinations {
+        current: Some(initial),
+        maximum,
+        repeat,
+    })
+}
+
+impl SourceCombinations {
+    fn advance(&mut self) {
+        let current = self
+            .current
+            .as_mut()
+            .expect("advance is only called while a combination exists");
+        for index in (0..current.len()).rev() {
+            let remaining = current.len() - index - 1;
+            let upper_bound = if self.repeat {
+                i128::from(self.maximum)
+            } else {
+                i128::from(self.maximum) - i128::try_from(remaining).expect("usize fits in i128")
+            };
+            if i128::from(current[index]) >= upper_bound {
+                continue;
+            }
+
+            current[index] += 1;
+            let next_value = current[index];
+            for (suffix_offset, value) in current[index + 1..].iter_mut().enumerate() {
+                *value = if self.repeat {
+                    next_value
+                } else {
+                    let offset = i128::try_from(suffix_offset + 1).expect("usize fits in i128");
+                    i64::try_from(i128::from(next_value) + offset)
+                        .expect("combination values never exceed the validated maximum")
+                };
+            }
+            return;
+        }
+        self.current = None;
+    }
+}
+
+impl Iterator for SourceCombinations {
+    type Item = Vec<i64>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let output = self.current.clone()?;
+        self.advance();
+        Some(output)
+    }
 }
 
 pub(crate) fn solve(numbers: &[i64], target: Fraction) -> Result<BTreeSet<Expr>, FractionError> {
@@ -117,18 +179,26 @@ fn search(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use itertools::Itertools;
 
     #[test]
     fn enumerates_source_numbers_in_lexicographic_order() {
-        let without_repeat = source_combinations(1, 4, 2, false).unwrap();
+        let without_repeat: Vec<_> = source_combinations(1, 4, 2, false).unwrap().collect();
         assert_eq!(without_repeat.len(), 6);
         assert_eq!(without_repeat.first(), Some(&vec![1, 2]));
         assert_eq!(without_repeat.last(), Some(&vec![3, 4]));
 
-        let with_repeat = source_combinations(1, 4, 2, true).unwrap();
+        let with_repeat: Vec<_> = source_combinations(1, 4, 2, true).unwrap().collect();
         assert_eq!(with_repeat.len(), 10);
         assert_eq!(with_repeat.first(), Some(&vec![1, 1]));
         assert_eq!(with_repeat.last(), Some(&vec![4, 4]));
+    }
+
+    #[test]
+    fn does_not_materialize_a_large_source_range() {
+        let mut combinations = source_combinations(0, 1_000_000_000, 2, false).unwrap();
+        assert_eq!(combinations.next(), Some(vec![0, 1]));
+        assert_eq!(combinations.next(), Some(vec![0, 2]));
     }
 
     #[test]
@@ -136,7 +206,7 @@ mod tests {
         assert!(source_combinations(1, 3, 0, false).is_err());
         assert!(source_combinations(3, 1, 2, false).is_err());
         assert!(source_combinations(1, 3, 4, false).is_err());
-        assert!(source_combinations(1, 3, 4, true).is_ok());
+        assert_eq!(source_combinations(1, 3, 4, true).unwrap().count(), 15);
     }
 
     #[test]
@@ -173,7 +243,7 @@ mod tests {
 
     #[test]
     fn pair_reduction_matches_independent_tree_shape_oracle() {
-        let numbers = [1, 2, 3];
+        let numbers = [1, 2, 3, 4];
         let actual = generate_expressions(&numbers).unwrap();
         let mut expected = BTreeSet::new();
         for permutation in numbers.into_iter().permutations(numbers.len()).unique() {

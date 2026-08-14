@@ -1,0 +1,19 @@
+[project]
+name = "analyze"
+version = "0.1.0"
+description = "Analyze calc-24 solutions CSV files and generate Markdown reports"
+readme = "README.md"
+authors = [
+    { name = "MioYiSama", email = "mioyisama@gmail.com" }
+]
+requires-python = ">=3.13"
+dependencies = [
+    "polars>=1.43.2",
+]
+
+[project.scripts]
+analyze = "analyze:main"
+
+[build-system]
+requires = ["uv_build>=0.12.3,<0.13.0"]
+build-backend = "uv_build"

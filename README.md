@@ -22,7 +22,7 @@ writes the results to a CSV file.
 
 ## Requirements
 
-- A Rust toolchain with Rust 2024 edition support
+- Rust 1.85 or later
 
 ## Build
 
@@ -93,10 +93,13 @@ Example:
 
 ```csv
 source_numbers,has_solution,solution_count,solutions
-"[1, 1]",false,0,""
-"[1, 3]",true,1,1 + 3
-"[2, 2]",true,2,2 + 2 | 2 * 2
+"[1, 2]",true,1,1 + 2
+"[1, 3]",true,2,1 * 3 | 3 / 1
+"[2, 3]",false,0,
 ```
+
+This example corresponds to `--min 1 --max 3 --count 2 --target 3`
+without `--repeat`.
 
 Rows and expressions are emitted in deterministic order.
 
@@ -141,8 +144,10 @@ All tree calculations use a reduced `Fraction { numerator: i128, denominator:
 i128 }`. The denominator is always positive, and checked arithmetic reports an
 error on overflow instead of silently dropping a search branch.
 
-The search is exhaustive and grows combinatorially as the range or number count
-increases. The defaults are intended for the traditional four-number puzzle.
+Source-number combinations and CSV rows are processed incrementally rather
+than accumulated in memory. The search still grows combinatorially as the
+range or number count increases, so the defaults are intended for the
+traditional four-number puzzle.
 
 ## Development
 

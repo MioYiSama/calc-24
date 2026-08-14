@@ -1,7 +1,9 @@
+//! Checked exact arithmetic over reduced fractions.
+
 use std::error::Error;
 use std::fmt;
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Fraction {
     numerator: i128,
     denominator: i128,
@@ -24,13 +26,13 @@ impl Fraction {
             return Err(FractionError::DivisionByZero);
         }
 
+        if numerator == 0 {
+            return Ok(Self::ZERO);
+        }
+
         if denominator < 0 {
             denominator = denominator.checked_neg().ok_or(FractionError::Overflow)?;
             numerator = numerator.checked_neg().ok_or(FractionError::Overflow)?;
-        }
-
-        if numerator == 0 {
-            return Ok(Self::ZERO);
         }
 
         let divisor = gcd(numerator.unsigned_abs(), denominator as u128) as i128;
@@ -142,6 +144,7 @@ mod tests {
     fn normalizes_sign_and_reduces() {
         assert_eq!(Fraction::new(2, -4), Fraction::new(-1, 2));
         assert_eq!(Fraction::new(0, -99), Ok(Fraction::ZERO));
+        assert_eq!(Fraction::new(0, i128::MIN), Ok(Fraction::ZERO));
     }
 
     #[test]

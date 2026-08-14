@@ -1,3 +1,5 @@
+//! Command-line entry point and incremental CSV output.
+
 mod expression;
 mod fraction;
 mod solver;
@@ -5,13 +7,12 @@ mod solver;
 use clap::Parser;
 use fraction::Fraction;
 use itertools::Itertools;
-use polars::prelude::*;
 use solver::{solve, source_combinations};
 use std::error::Error;
-use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use tempfile::NamedTempFile;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -20,15 +21,15 @@ use std::process::ExitCode;
 )]
 struct Args {
     /// Integer target value.
-    #[arg(long, default_value_t = 24)]
+    #[arg(long, default_value_t = 24, allow_hyphen_values = true)]
     target: i64,
 
     /// Inclusive minimum source number.
-    #[arg(long = "min", default_value_t = 1)]
+    #[arg(long = "min", default_value_t = 1, allow_hyphen_values = true)]
     minimum: i64,
 
     /// Inclusive maximum source number.
-    #[arg(long = "max", default_value_t = 10)]
+    #[arg(long = "max", default_value_t = 10, allow_hyphen_values = true)]
     maximum: i64,
 
     /// Allow the same source number to be selected more than once.
@@ -48,7 +49,7 @@ struct Args {
 struct OutputRow {
     source_numbers: String,
     has_solution: bool,
-    solution_count: u64,
+    solution_count: usize,
     solutions: String,
 }
 
@@ -66,48 +67,54 @@ fn run(args: Args) -> Result<(), Box<dyn Error>> {
     let combinations = source_combinations(args.minimum, args.maximum, args.count, args.repeat)
         .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?;
     let target = Fraction::from_integer(args.target);
-    let mut rows = Vec::with_capacity(combinations.len());
-
-    for numbers in combinations {
-        let solutions = solve(&numbers, target)?;
-        let solution_count = u64::try_from(solutions.len())
-            .map_err(|_| io::Error::other("solution count does not fit in u64"))?;
-        rows.push(OutputRow {
-            source_numbers: format!("[{}]", numbers.iter().format(", ")),
-            has_solution: !solutions.is_empty(),
-            solution_count,
-            solutions: solutions.iter().format(" | ").to_string(),
-        });
-    }
-
-    write_csv(&args.output, rows)?;
+    write_csv(
+        &args.output,
+        combinations.map(|numbers| {
+            let solutions = solve(&numbers, target)?;
+            let solution_count = solutions.len();
+            Ok::<_, fraction::FractionError>(OutputRow {
+                source_numbers: format!("[{}]", numbers.iter().format(", ")),
+                has_solution: solution_count != 0,
+                solution_count,
+                solutions: solutions.iter().format(" | ").to_string(),
+            })
+        }),
+    )?;
     eprintln!("wrote results to {}", args.output.display());
     Ok(())
 }
 
-fn write_csv(path: &Path, rows: Vec<OutputRow>) -> Result<(), Box<dyn Error>> {
-    let mut source_numbers = Vec::with_capacity(rows.len());
-    let mut has_solution = Vec::with_capacity(rows.len());
-    let mut solution_count = Vec::with_capacity(rows.len());
-    let mut solutions = Vec::with_capacity(rows.len());
-    for row in rows {
-        source_numbers.push(row.source_numbers);
-        has_solution.push(row.has_solution);
-        solution_count.push(row.solution_count);
-        solutions.push(row.solutions);
+fn write_csv<I, E>(path: &Path, rows: I) -> Result<(), Box<dyn Error>>
+where
+    I: IntoIterator<Item = Result<OutputRow, E>>,
+    E: Error + 'static,
+{
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut temporary = NamedTempFile::new_in(parent)?;
+    {
+        let mut writer = csv::Writer::from_writer(temporary.as_file_mut());
+        writer.write_record([
+            "source_numbers",
+            "has_solution",
+            "solution_count",
+            "solutions",
+        ])?;
+        for row in rows {
+            let row = row?;
+            writer.write_record([
+                row.source_numbers,
+                row.has_solution.to_string(),
+                row.solution_count.to_string(),
+                row.solutions,
+            ])?;
+        }
+        writer.flush()?;
     }
-
-    let mut frame = df!(
-        "source_numbers" => source_numbers,
-        "has_solution" => has_solution,
-        "solution_count" => solution_count,
-        "solutions" => solutions,
-    )?;
-    let mut file = File::create(path)?;
-    CsvWriter::new(&mut file)
-        .include_header(true)
-        .with_separator(b',')
-        .finish(&mut frame)?;
+    temporary.as_file().sync_all()?;
+    temporary.persist(path)?;
     Ok(())
 }
 
@@ -115,21 +122,28 @@ fn write_csv(path: &Path, rows: Vec<OutputRow>) -> Result<(), Box<dyn Error>> {
 mod tests {
     use super::*;
     use std::fs;
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use tempfile::tempdir;
 
     #[test]
     fn default_source_configuration_has_210_rows() {
-        assert_eq!(source_combinations(1, 10, 4, false).unwrap().len(), 210);
+        assert_eq!(source_combinations(1, 10, 4, false).unwrap().count(), 210);
+    }
+
+    #[test]
+    fn accepts_negative_values_as_separate_cli_arguments() {
+        let args =
+            Args::try_parse_from(["calc-24", "--target", "-1", "--min", "-3", "--max", "-1"])
+                .unwrap();
+
+        assert_eq!(args.target, -1);
+        assert_eq!(args.minimum, -3);
+        assert_eq!(args.maximum, -1);
     }
 
     #[test]
     fn writes_the_fixed_csv_schema_and_empty_solution_cell() {
-        let unique = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let path =
-            std::env::temp_dir().join(format!("calc-24-test-{}-{unique}.csv", std::process::id()));
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("output.csv");
         let rows = vec![
             OutputRow {
                 source_numbers: "[1, 2, 3, 4]".to_owned(),
@@ -145,16 +159,36 @@ mod tests {
             },
         ];
 
-        write_csv(&path, rows).unwrap();
-        let csv = fs::read_to_string(&path).unwrap();
-        fs::remove_file(&path).unwrap();
-
-        let lines: Vec<&str> = csv.lines().collect();
+        write_csv(&path, rows.into_iter().map(Ok::<_, io::Error>)).unwrap();
+        let mut reader = csv::Reader::from_path(&path).unwrap();
         assert_eq!(
-            lines[0],
-            "source_numbers,has_solution,solution_count,solutions"
+            reader.headers().unwrap(),
+            &csv::StringRecord::from(vec![
+                "source_numbers",
+                "has_solution",
+                "solution_count",
+                "solutions",
+            ])
         );
-        assert!(lines[1].contains("true,1,1 * 2 * 3 * 4"));
-        assert!(lines[2].ends_with("false,0,\"\""));
+        let records: Vec<_> = reader.records().collect::<Result<_, _>>().unwrap();
+        assert_eq!(
+            records[0],
+            csv::StringRecord::from(vec!["[1, 2, 3, 4]", "true", "1", "1 * 2 * 3 * 4"])
+        );
+        assert_eq!(
+            records[1],
+            csv::StringRecord::from(vec!["[1, 1, 1, 1]", "false", "0", ""])
+        );
+    }
+
+    #[test]
+    fn preserves_existing_output_when_row_generation_fails() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("output.csv");
+        fs::write(&path, "existing data").unwrap();
+        let rows = [Err::<OutputRow, _>(io::Error::other("generation failed"))];
+
+        assert!(write_csv(&path, rows).is_err());
+        assert_eq!(fs::read_to_string(path).unwrap(), "existing data");
     }
 }

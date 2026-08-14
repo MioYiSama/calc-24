@@ -1,0 +1,9 @@
+[package]
+name = "calc-24"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+clap = { version = "4.5.47", features = ["derive"] }
+itertools = "0.15.0"
+polars = "0.55.2"

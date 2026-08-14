@@ -1,2 +1,4 @@
 /target
 **/*.csv
+**/*.xlsx
+.DS_Store

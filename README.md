@@ -18,6 +18,7 @@ writes the results to a CSV file.
   addition and multiplication
 - Minimal parentheses that preserve the expression tree under standard
   precedence and left-associativity rules
+- Parallel solving across all available logical CPUs using Tokio
 - Stable, machine-readable CSV output, including combinations with no solution
 
 ## Requirements
@@ -145,8 +146,10 @@ i128 }`. The denominator is always positive, and checked arithmetic reports an
 error on overflow instead of silently dropping a search branch.
 
 Source-number combinations and CSV rows are processed incrementally rather
-than accumulated in memory. The search still grows combinatorially as the
-range or number count increases, so the defaults are intended for the
+than accumulated in memory. Tokio runs CPU-bound solver jobs concurrently using
+all logical CPUs reported by the operating system, while a bounded reorder
+window keeps the CSV rows deterministic. The search still grows combinatorially
+as the range or number count increases, so the defaults are intended for the
 traditional four-number puzzle.
 
 ## Development

@@ -1,18 +1,24 @@
-//! Command-line entry point and incremental CSV output.
+//! Tokio-powered parallel solving and incremental CSV output.
 
 mod expression;
 mod fraction;
 mod solver;
 
 use clap::Parser;
-use fraction::Fraction;
+use fraction::{Fraction, FractionError};
 use itertools::Itertools;
-use solver::{solve, source_combinations};
+use solver::{SourceCombinations, solve, source_combinations};
+use std::collections::BTreeMap;
 use std::error::Error;
+use std::fs::File;
 use std::io;
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 use tempfile::NamedTempFile;
+use tokio::sync::Semaphore;
+use tokio::task::{JoinError, JoinSet};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -53,8 +59,9 @@ struct OutputRow {
     solutions: String,
 }
 
-fn main() -> ExitCode {
-    match run(Args::parse()) {
+#[tokio::main(flavor = "multi_thread")]
+async fn main() -> ExitCode {
+    match run(Args::parse()).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("error: {error}");
@@ -63,58 +70,153 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(args: Args) -> Result<(), Box<dyn Error>> {
+async fn run(args: Args) -> Result<(), Box<dyn Error>> {
     let combinations = source_combinations(args.minimum, args.maximum, args.count, args.repeat)
         .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?;
     let target = Fraction::from_integer(args.target);
-    write_csv(
-        &args.output,
-        combinations.map(|numbers| {
-            let solutions = solve(&numbers, target)?;
-            let solution_count = solutions.len();
-            Ok::<_, fraction::FractionError>(OutputRow {
-                source_numbers: format!("[{}]", numbers.iter().format(", ")),
-                has_solution: solution_count != 0,
-                solution_count,
-                solutions: solutions.iter().format(" | ").to_string(),
-            })
-        }),
-    )?;
-    eprintln!("wrote results to {}", args.output.display());
+    let solver_threads = std::thread::available_parallelism()?;
+    solve_to_csv(&args.output, combinations, target, solver_threads).await?;
+    eprintln!(
+        "wrote results to {} using up to {} solver threads",
+        args.output.display(),
+        solver_threads
+    );
     Ok(())
 }
 
-fn write_csv<I, E>(path: &Path, rows: I) -> Result<(), Box<dyn Error>>
-where
-    I: IntoIterator<Item = Result<OutputRow, E>>,
-    E: Error + 'static,
-{
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let mut temporary = NamedTempFile::new_in(parent)?;
-    {
-        let mut writer = csv::Writer::from_writer(temporary.as_file_mut());
+fn solve_row(numbers: Vec<i64>, target: Fraction) -> Result<OutputRow, FractionError> {
+    let solutions = solve(&numbers, target)?;
+    let solution_count = solutions.len();
+    Ok(OutputRow {
+        source_numbers: format!("[{}]", numbers.iter().format(", ")),
+        has_solution: solution_count != 0,
+        solution_count,
+        solutions: solutions.iter().format(" | ").to_string(),
+    })
+}
+
+type SolverTaskResult = Result<(usize, Result<OutputRow, FractionError>), JoinError>;
+
+fn spawn_solver_task(
+    tasks: &mut JoinSet<SolverTaskResult>,
+    semaphore: Arc<Semaphore>,
+    index: usize,
+    numbers: Vec<i64>,
+    target: Fraction,
+) {
+    tasks.spawn(async move {
+        let _permit = semaphore
+            .acquire_owned()
+            .await
+            .expect("the solver semaphore remains open until all tasks finish");
+        tokio::task::spawn_blocking(move || (index, solve_row(numbers, target))).await
+    });
+}
+
+async fn solve_to_csv(
+    path: &Path,
+    mut combinations: SourceCombinations,
+    target: Fraction,
+    solver_threads: NonZeroUsize,
+) -> Result<(), Box<dyn Error>> {
+    let mut output = CsvOutput::new(path)?;
+    let semaphore = Arc::new(Semaphore::new(solver_threads.get()));
+    let reorder_window = solver_threads.get().saturating_mul(4);
+    let mut tasks = JoinSet::new();
+    let mut completed = BTreeMap::new();
+    let mut next_task_index = 0_usize;
+    let mut next_output_index = 0_usize;
+
+    loop {
+        while next_task_index - next_output_index < reorder_window {
+            let Some(numbers) = combinations.next() else {
+                break;
+            };
+            spawn_solver_task(
+                &mut tasks,
+                Arc::clone(&semaphore),
+                next_task_index,
+                numbers,
+                target,
+            );
+            next_task_index = next_task_index
+                .checked_add(1)
+                .ok_or_else(|| io::Error::other("too many source combinations"))?;
+        }
+
+        let Some(task) = tasks.join_next().await else {
+            break;
+        };
+        let (index, row) = task??;
+        completed.insert(index, row?);
+
+        while let Some(row) = completed.remove(&next_output_index) {
+            output.write_row(row)?;
+            next_output_index += 1;
+        }
+    }
+
+    debug_assert!(completed.is_empty());
+    debug_assert_eq!(next_output_index, next_task_index);
+    output.commit(path)?;
+    Ok(())
+}
+
+struct CsvOutput {
+    writer: csv::Writer<File>,
+    temporary: NamedTempFile,
+}
+
+impl CsvOutput {
+    fn new(path: &Path) -> Result<Self, Box<dyn Error>> {
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let temporary = NamedTempFile::new_in(parent)?;
+        let mut writer = csv::Writer::from_writer(temporary.reopen()?);
         writer.write_record([
             "source_numbers",
             "has_solution",
             "solution_count",
             "solutions",
         ])?;
-        for row in rows {
-            let row = row?;
-            writer.write_record([
-                row.source_numbers,
-                row.has_solution.to_string(),
-                row.solution_count.to_string(),
-                row.solutions,
-            ])?;
-        }
-        writer.flush()?;
+        Ok(Self { writer, temporary })
     }
-    temporary.as_file().sync_all()?;
-    temporary.persist(path)?;
+
+    fn write_row(&mut self, row: OutputRow) -> Result<(), csv::Error> {
+        self.writer.write_record([
+            row.source_numbers,
+            row.has_solution.to_string(),
+            row.solution_count.to_string(),
+            row.solutions,
+        ])
+    }
+
+    fn commit(self, path: &Path) -> Result<(), Box<dyn Error>> {
+        let Self {
+            mut writer,
+            temporary,
+        } = self;
+        writer.flush()?;
+        writer.get_ref().sync_all()?;
+        drop(writer);
+        temporary.persist(path)?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+fn write_csv<I, E>(path: &Path, rows: I) -> Result<(), Box<dyn Error>>
+where
+    I: IntoIterator<Item = Result<OutputRow, E>>,
+    E: Error + 'static,
+{
+    let mut output = CsvOutput::new(path)?;
+    for row in rows {
+        output.write_row(row?)?;
+    }
+    output.commit(path)?;
     Ok(())
 }
 
@@ -138,6 +240,52 @@ mod tests {
         assert_eq!(args.target, -1);
         assert_eq!(args.minimum, -3);
         assert_eq!(args.maximum, -1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn parallel_solver_preserves_combination_order() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("parallel.csv");
+        let combinations = source_combinations(1, 4, 2, false).unwrap();
+
+        solve_to_csv(
+            &path,
+            combinations,
+            Fraction::from_integer(24),
+            NonZeroUsize::new(2).unwrap(),
+        )
+        .await
+        .unwrap();
+
+        let mut reader = csv::Reader::from_path(path).unwrap();
+        let source_numbers: Vec<_> = reader
+            .records()
+            .map(|record| record.unwrap()[0].to_owned())
+            .collect();
+        assert_eq!(
+            source_numbers,
+            ["[1, 2]", "[1, 3]", "[1, 4]", "[2, 3]", "[2, 4]", "[3, 4]"]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn parallel_solver_failure_preserves_existing_output() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("existing.csv");
+        fs::write(&path, "existing data").unwrap();
+        let combinations = source_combinations(i64::MAX, i64::MAX, 3, true).unwrap();
+
+        assert!(
+            solve_to_csv(
+                &path,
+                combinations,
+                Fraction::from_integer(24),
+                NonZeroUsize::new(2).unwrap(),
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(fs::read_to_string(path).unwrap(), "existing data");
     }
 
     #[test]
